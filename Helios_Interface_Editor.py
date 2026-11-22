@@ -3612,6 +3612,19 @@ ARG_FILE_NAME_WORDS = ("arg",)
 ARG_MENTION_PATTERN = re.compile(r"\b(?:external_)?arg(?:_number)?\b")
 ARG_VALUE_FIELD_NAMES = ("arg", "arg_number")       # fields / parameters whose value is an Arg #
 COMMAND_FILE_NAME_WORDS = ("command", "cmd")
+# Any file with this name, anywhere in the aircraft's folder, is always run and searched for args,
+# whether or not it mentions an arg word or anything includes it (lamp lists often give an
+# arg to every lamp in a table:  { name = "MASTER_CAUTION", arg = 404 } ).
+LAMPS_FILE_NAME = "lamps.lua"
+# A function with a parameter named like an arg  (function create_caution_lamp(arg_, param_)):
+# its file is run so calls to it in other files can be read by its parameter roles.
+ARG_FUNCTION_DEFINITION_PATTERN = re.compile(
+    r"function\s+[\w.:]+\s*\([^)]*\barg(?:ument)?_?\d*\s*[,)]|function\s+[\w.:]+\s*\(\s*arg\w*", re.IGNORECASE)
+
+
+def is_lamps_file(file_path):
+    """True for a lamps.lua file (any folder, any letter case)."""
+    return os.path.basename(file_path).lower() == LAMPS_FILE_NAME
 
 # Safety limits for running Lua.
 MAX_LOOP_ITERATIONS = 10000        # per loop
@@ -7233,7 +7246,155 @@ class TableRowBuilder:
         self.scanned_file_path = parsed_file.file_path
         found_mentions = []
         self.visit_statements_for_arg_mentions(parsed_file.statements, found_mentions)
+        if is_lamps_file(parsed_file.file_path):
+            self.visit_statements_for_lamp_entries(parsed_file.statements, found_mentions)
         return found_mentions
+
+    LAMP_NAME_FIELD_NAMES = ("name", "id", "lamp", "label", "hint")
+
+    def visit_statements_for_lamp_entries(self, statements, found_mentions):
+        """lamps.lua only: list entries that give an arg but are not assigned to a variable of
+        their own,  lamps = { { name = "MASTER_CAUTION", arg = 404 }, MASTER_ARM = { arg = 12 } }.
+        Each gives (name, arg); the name is the entry's name / id field, else its key in the list."""
+        for statement in statements:
+            kind = statement.kind
+            if kind in ("local", "assign"):
+                for value_node in statement.values:
+                    self.collect_lamp_entries(value_node, None, found_mentions, 0)
+            elif kind in ("local_function", "function"):
+                self.visit_statements_for_lamp_entries(statement.definition.body_statements, found_mentions)
+            elif kind == "if":
+                for _condition, branch_statements in statement.branches:
+                    self.visit_statements_for_lamp_entries(branch_statements, found_mentions)
+            elif kind in ("while", "repeat", "numeric_for", "generic_for", "do"):
+                self.visit_statements_for_lamp_entries(statement.body, found_mentions)
+
+    def collect_lamp_entries(self, value_node, entry_key, found_mentions, depth):
+        """Walk a table constructor; every sub-table with an arg field gives one mention."""
+        if value_node is None or depth > 6:
+            return
+        if value_node.kind == "call":                         # make_lamps{ ... } / make_lamps({ ... })
+            for argument_node in value_node.arguments:
+                self.collect_lamp_entries(argument_node, entry_key, found_mentions, depth + 1)
+            return
+        if value_node.kind != "table":
+            return
+        arg_node = self.field_value_node(value_node, ARG_VALUE_FIELD_NAMES)
+        if arg_node is not None and depth > 0:
+            name_node = self.field_value_node(value_node, self.LAMP_NAME_FIELD_NAMES)
+            entry_name = self.evaluated_value(name_node) if name_node is not None else entry_key
+            if isinstance(entry_name, str) and entry_name.strip():
+                self.remember_arg_mention(found_mentions, entry_name.strip(), arg_node)
+        for key_node, sub_node in value_node.fields:
+            key_text = key_node.value if key_node is not None and key_node.kind == "string" else None
+            self.collect_lamp_entries(sub_node, key_text, found_mentions, depth + 1)
+
+    # ---- functions that pass an arg on (read the same way clickabledata.lua's element functions are)
+    def collect_assigned_call_arg_mentions(self, statement, found_mentions):
+        """NAME = some_function(..., 404, ...): the call is read by its parameter roles."""
+        for target_position, target_node in enumerate(statement.targets):
+            if target_position < len(statement.values) and statement.values[target_position].kind == "call":
+                self.collect_call_arg_mentions(statement.values[target_position],
+                                               self.variable_name_text(target_node), found_mentions)
+
+    def call_arg_nodes(self, call_node):
+        """(arg nodes, hint node, function label) of a call read as a clickabledata element function
+        is: by the called function's parameter roles (from its body and parameter names), or, when
+        its definition is unavailable, by guess_parameter_roles - which must then find both a
+        device and an arg, so ordinary calls such as print(5) never count."""
+        if call_node.method_name is not None:
+            return [], None, ""
+        function_label = dotted_name(call_node.function_expression) or call_node.function_expression.raw_text
+        function_value = self.evaluated_value(call_node.function_expression)
+        definition = function_value.definition if isinstance(function_value, LuaFunction) else \
+            self.definition_named(function_label)
+        if definition is not None:
+            roles = self.context.analyze_parameter_roles(definition)
+        else:
+            roles = self.guess_parameter_roles(call_node.arguments)
+            if "device" not in roles.values():
+                return [], [], function_label
+        _device_node, _command_nodes, arg_nodes = self.argument_nodes_by_role(call_node.arguments, roles)
+        # arguments that can name the arg: hint text and parameters with no role of their own
+        #   create_caution_lamp(arg_, param_)  <-  create_caution_lamp(26, CautionLights.CPT_LTS_FIRE_RIGHT)
+        name_nodes = [argument_node for position, argument_node in enumerate(call_node.arguments)
+                      if roles.get(position) in (None, "hint", "name")]
+        return arg_nodes, name_nodes, function_label
+
+    def definition_named(self, function_label):
+        """The parsed definition of a function known only by its name (its Lua was not run in a way
+        that gave the call a function value), or None.  The first definition found wins."""
+        short_name = re.split(r"[.:]", function_label)[-1]
+        for definition in self.context.function_definitions:
+            if definition.name and re.split(r"[.:]", definition.name)[-1] == short_name:
+                return definition
+        return None
+
+    def name_of_argument(self, argument_node):
+        """A name for an arg from one argument of its call: text as it is
+        ("Fire Light"), or the last part of a variable written there
+        (CautionLights.CPT_LTS_FIRE_RIGHT -> CPT_LTS_FIRE_RIGHT).  None for numbers and other values."""
+        if argument_node.kind == "string":
+            text_value = argument_node.value
+            return text_value.strip() if isinstance(text_value, str) and text_value.strip() else None
+        if argument_node.kind in ("name", "index"):
+            path_segments = split_variable_path(dotted_name(argument_node) or argument_node.raw_text)
+            if path_segments:
+                last_segment = path_segments[-1]
+                return last_segment if isinstance(last_segment, str) else format_number_text(last_segment)
+        evaluated = self.evaluated_value(argument_node)
+        return evaluated.strip() if isinstance(evaluated, str) and evaluated.strip() else None
+
+    def collect_call_arg_mentions(self, call_node, variable_name, found_mentions):
+        """Each arg a call passes through a function's arg parameter gives (name, Arg #).  The name
+        is the variable the call is assigned to, else the call's hint text / first text argument,
+        else  function_arg."""
+        arg_nodes, name_nodes, function_label = self.call_arg_nodes(call_node)
+        if not arg_nodes:
+            return
+        entry_name = variable_name
+        if not entry_name:
+            entry_name = next((name for name in (self.name_of_argument(node) for node in name_nodes) if name), None)
+        for arg_node in arg_nodes:
+            arg_number = self.arg_number_of(arg_node)
+            if arg_number is not None:
+                found_mentions.append((entry_name or f"{function_label}_{format_number_text(arg_number)}", arg_number))
+
+    def function_names_with_arg_role(self):
+        """(names of the functions parsed so far that take an arg, a compiled search for them);
+        rebuilt only when more functions were parsed."""
+        definitions = self.context.function_definitions
+        cached = getattr(self, "_arg_function_cache", None)
+        if cached is None or cached[0] != len(definitions):
+            names = set()
+            for definition in definitions:
+                if not definition.name:
+                    continue
+                try:
+                    has_arg_role = "arg" in self.context.analyze_parameter_roles(definition).values()
+                except Exception:
+                    has_arg_role = False
+                if has_arg_role:
+                    names.add(re.split(r"[.:]", definition.name)[-1])
+            pattern = re.compile(r"\b(?:" + "|".join(re.escape(name) for name in sorted(names)) + r")\b") if names else None
+            cached = self._arg_function_cache = (len(definitions), pattern)
+        return cached[1]
+
+    def cached_source_text(self, file_path):
+        """A file's text, read once per aircraft however often the quick tests look at it."""
+        source_cache = self.__dict__.setdefault("_source_text_cache", {})
+        if file_path not in source_cache:
+            source_cache[file_path] = read_lua_file_text(file_path)
+        return source_cache[file_path]
+
+    def source_may_pass_args(self, file_path, source_text):
+        """The quick text test that decides whether a file is parsed and run at all: it has an arg
+        word, is a lamps.lua, or mentions a function that takes an arg."""
+        if is_lamps_file(file_path) or ARG_MENTION_PATTERN.search(source_text) \
+                or ARG_FUNCTION_DEFINITION_PATTERN.search(source_text):
+            return True
+        arg_function_pattern = self.function_names_with_arg_role()
+        return bool(arg_function_pattern and arg_function_pattern.search(source_text))
 
     def remember_arg_mention(self, found_mentions, variable_name, arg_node):
         """Keep (variable name, Arg #) when the arg expression gives a number."""
@@ -7247,6 +7408,9 @@ class TableRowBuilder:
             kind = statement.kind
             if kind in ("local", "assign"):
                 self.collect_assignment_arg_mentions(statement, found_mentions)
+                self.collect_assigned_call_arg_mentions(statement, found_mentions)
+            elif kind == "call":                                 # make_lamp("MASTER_CAUTION", 404)
+                self.collect_call_arg_mentions(statement.expression, None, found_mentions)
             elif kind in ("local_function", "function"):
                 self.visit_statements_for_arg_mentions(statement.definition.body_statements, found_mentions)
             elif kind == "if":
@@ -7284,6 +7448,9 @@ class TableRowBuilder:
         numbers_in_table = {row.get(arg_number_column, "") for row in existing_rows} - {""}
         names_in_table = {row.get(arg_name_column, "") for row in existing_rows} - {""}
         mention_rows, files_used = [], []
+        for _pass in range(2):         # first run every file that defines or mentions args, so a call in
+            for candidate_path in candidate_file_paths:      # one file can use a function defined in another
+                self.parsed_file_with_arg_words(candidate_path)
         for candidate_path in candidate_file_paths:
             parsed_file = self.parsed_file_with_arg_words(candidate_path)
             if parsed_file is None:
@@ -7300,11 +7467,11 @@ class TableRowBuilder:
         context = self.context
         parsed_file = context.parsed_files.get(LuaExecutionContext.file_key(candidate_path))
         try:
-            source_text = parsed_file.source_text if parsed_file else read_lua_file_text(candidate_path)
+            source_text = parsed_file.source_text if parsed_file else self.cached_source_text(candidate_path)
         except OSError:
             return None
-        if not ARG_MENTION_PATTERN.search(source_text):
-            return None                                    # no arg word: never parsed or run
+        if not self.source_may_pass_args(candidate_path, source_text):
+            return None                                    # no arg word / arg function: never parsed or run
         context.run_lua_file(candidate_path)               # skipped when it already ran
         return context.parsed_files.get(LuaExecutionContext.file_key(candidate_path))
 
@@ -7933,7 +8100,13 @@ def find_aircraft_files(search_root_folder):
     The .lua list is also what the viewport search looks through."""
     paths_by_category = {"lua": [], "clickabledata": [], "input": [], "corrections": []}
     root_folder_name = os.path.basename(search_root_folder).lower()
-    for folder_path, _sub_folders, file_names in os.walk(search_root_folder):
+    visited_real_folders = set()
+    for folder_path, sub_folders, file_names in os.walk(search_root_folder, followlinks=True):
+        real_folder = os.path.normcase(os.path.realpath(folder_path))
+        if real_folder in visited_real_folders:          # a link back into a folder already searched
+            sub_folders[:] = []
+            continue
+        visited_real_folders.add(real_folder)
         folder_parts = [root_folder_name] + os.path.relpath(folder_path, search_root_folder).lower().replace(
             "\\", "/").split("/")
         is_input_folder = "input" in folder_parts
@@ -9075,7 +9248,12 @@ class TableGenerator:
         input_or_clickable_keys = {LuaExecutionContext.file_key(path)
                                    for path in self.input_file_paths + self.clickabledata_paths}
         for other_file_path in sorted(self.lua_file_paths):
-            if LuaExecutionContext.file_key(other_file_path) not in input_or_clickable_keys:
+            if LuaExecutionContext.file_key(other_file_path) in input_or_clickable_keys:
+                continue
+            if is_lamps_file(other_file_path):            # a lamps.lua found in ANY subfolder is used by every aircraft
+                for other_files in self.other_files_by_clickabledata.values():
+                    other_files.append(other_file_path)
+            else:
                 self.other_files_by_clickabledata[self.closest_clickabledata(other_file_path)].append(other_file_path)
 
     def aircraft_jobs(self):
@@ -9153,6 +9331,18 @@ class TableGenerator:
         """Step 5 (after duplicate removal): an arg whose only element row was removed as a
         duplicate (e.g. a variant branch with the same device / command) still gets its row."""
         result = self.result
+        for lamps_path in self.other_files_by_clickabledata[clickabledata_path]:      # every lamps.lua is run
+            if is_lamps_file(lamps_path):
+                try:
+                    row_builder.context.run_lua_file(lamps_path)
+                except Exception as error:
+                    row_builder.context.warnings.append(f"{self.relative_path(lamps_path)}: {error}")
+        lamps_rows, lamps_files = row_builder.build_arg_mention_rows(      # lamp names first: they read best
+            [path for path in self.other_files_by_clickabledata[clickabledata_path] if is_lamps_file(path)],
+            aircraft_rows)
+        aircraft_rows += lamps_rows
+        result.arg_mention_row_count += len(lamps_rows)
+        result.arg_mention_file_paths += [path for path in lamps_files if path not in result.arg_mention_file_paths]
         arg_rows, files_used = row_builder.build_definition_file_rows(clickabledata_path, aircraft_rows, "arg")
         aircraft_rows += arg_rows
         result.arg_row_count += len(arg_rows)
@@ -12818,7 +13008,8 @@ class ArgNameSearch:
     def run_arg_files_nothing_includes(self, context):
         """Step 2: every file whose name has an arg word is run, even when nothing includes it."""
         for lua_file_path in sorted(self.lua_file_paths):
-            has_arg_word = any(word in os.path.basename(lua_file_path).lower() for word in ARG_FILE_NAME_WORDS)
+            has_arg_word = is_lamps_file(lua_file_path) or any(
+                word in os.path.basename(lua_file_path).lower() for word in ARG_FILE_NAME_WORDS)
             if LuaExecutionContext.file_key(lua_file_path) in self.input_file_keys or not has_arg_word:
                 continue
             try:
@@ -12840,6 +13031,10 @@ class ArgNameSearch:
     def read_other_files_with_arg_words(self, context, row_builder):
         """Step 3: every other .lua file that mentions an arg word is run and searched for args
         given to a variable (NAME.arg_number = 404, NAME = make_lamp{ arg = 404 })."""
+        for _first_pass in range(2):       # run every file that defines or mentions args before reading calls
+            for lua_file_path in sorted(self.lua_file_paths):
+                if LuaExecutionContext.file_key(lua_file_path) not in self.input_file_keys:
+                    self.arg_mentions_in_file(context, row_builder, lua_file_path)
         for lua_file_path in sorted(self.lua_file_paths):
             if LuaExecutionContext.file_key(lua_file_path) in self.input_file_keys:
                 continue
@@ -12852,9 +13047,9 @@ class ArgNameSearch:
         try:
             file_key = LuaExecutionContext.file_key(lua_file_path)
             parsed_file = context.parsed_files.get(file_key)
-            source_text = parsed_file.source_text if parsed_file else read_lua_file_text(lua_file_path)
-            if not ARG_MENTION_PATTERN.search(source_text):
-                return []                              # no arg word: never parsed or run
+            source_text = parsed_file.source_text if parsed_file else row_builder.cached_source_text(lua_file_path)
+            if not row_builder.source_may_pass_args(lua_file_path, source_text):
+                return []                              # no arg word / arg function: never parsed or run
             context.run_lua_file(lua_file_path)        # skipped when it already ran
             parsed_file = context.parsed_files.get(file_key)
             if parsed_file is None:
