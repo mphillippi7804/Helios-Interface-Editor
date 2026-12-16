@@ -1,5 +1,6 @@
 import bisect
 import glob
+import hashlib
 import itertools
 import threading
 import time
@@ -621,6 +622,79 @@ def load_editor_settings():
     except (OSError, ValueError):
         return {}
     return settings if isinstance(settings, dict) else {}
+
+# ── Autosave and version history ───────────────────────────────────────────────
+AUTOSAVE_INTERVAL_MS = 10_000          # saved files are written again this often (when changed)
+HISTORY_KEEP_SECONDS = 3600            # JSON > Restore offers the versions of the last hour only
+
+
+def history_folder_for(file_path):
+    """The folder holding the timed versions of one JSON file (Documents\\Helios\\Interface Editor\\History)."""
+    full_path = os.path.normcase(os.path.abspath(file_path))
+    short_id = hashlib.md5(full_path.encode("utf-8")).hexdigest()[:8]
+    safe_name = re.sub(r"[^\w.\-]+", "_", os.path.basename(file_path))
+    return os.path.join(documents_folder(), "Helios", "Interface Editor", "History", f"{safe_name}_{short_id}")
+
+
+def history_versions(file_path, now=None):
+    """[(time stamp as a float, path)] of the saved versions of a file from the last hour,
+    newest first.  Older versions are deleted."""
+    folder = history_folder_for(file_path)
+    now = time.time() if now is None else now
+    versions = []
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return []
+    for name in names:
+        version_path = os.path.join(folder, name)
+        match = re.fullmatch(r"(\d{8}_\d{6})(?:_\d+)?\.json", name)
+        if not match:
+            continue
+        try:
+            stamp = time.mktime(time.strptime(match.group(1), "%Y%m%d_%H%M%S"))
+        except (ValueError, OverflowError):
+            continue
+        if now - stamp > HISTORY_KEEP_SECONDS:
+            try:
+                os.remove(version_path)
+            except OSError:
+                pass
+            continue
+        versions.append((stamp, version_path))
+    return sorted(versions, reverse=True)
+
+
+def add_history_version(file_path, text, now=None):
+    """Keep `text` (what was just written to file_path) as a timed version, unless it is the same as
+    the newest version; versions more than an hour old are deleted.  Never raises."""
+    try:
+        now = time.time() if now is None else now
+        existing = history_versions(file_path, now)
+        if existing:
+            with open(existing[0][1], "r", encoding="utf-8") as newest_file:
+                if newest_file.read() == text:
+                    return
+        folder = history_folder_for(file_path)
+        os.makedirs(folder, exist_ok=True)
+        base_name = time.strftime("%Y%m%d_%H%M%S", time.localtime(now))
+        version_path, counter = os.path.join(folder, base_name + ".json"), 1
+        while os.path.exists(version_path):
+            counter += 1
+            version_path = os.path.join(folder, f"{base_name}_{counter}.json")
+        with open(version_path, "w", encoding="utf-8") as version_file:
+            version_file.write(text)
+    except Exception:
+        pass
+
+
+def write_file_atomically(path, text):
+    """Write text to path through a temporary file, so a crash never leaves half a file."""
+    temp_path = path + ".autosave.tmp"
+    with open(temp_path, "w", encoding="utf-8") as temp_file:
+        temp_file.write(text)
+    os.replace(temp_path, path)
+
 
 FONT_MONO = ("Consolas", 9)
 FONT_UI   = ("Segoe UI", 9)
@@ -10418,6 +10492,9 @@ class CommandTablePanel(tk.Frame):
                                 parent=self.host_window)
             return False
         self.show_generated_result(result)
+        fill_header = getattr(self.host_window, "apply_generated_header", None)
+        if self.is_current_reference and fill_header is not None:      # Type, Module and Name of the header
+            fill_header(chosen_folder_name(chosen_folder))
         self.current_file_path = None
         self.suggested_file_name = reference_table_file_name(chosen_folder)   # e.g. "MyJet Reference Table.json"
         self.table_aircraft = chosen_folder_name(chosen_folder) or None
@@ -10760,14 +10837,23 @@ class CommandTablePanel(tk.Frame):
             return False
         return self.write_table_file(chosen_path)
 
-    def write_table_file(self, file_path):
-        """Write the table and the viewport list to file_path as JSON and mark the table saved."""
+    def autosave(self):
+        """Write the table to its file when it has been saved before and has changed since.  Silent
+        (no messages), and not while a cell is being typed in."""
+        if not self.current_file_path or not self.has_unsaved_changes or self.active_cell_editor:
+            return False
+        return self.write_table_file(self.current_file_path, quiet=True)
+
+    def write_table_file(self, file_path, quiet=False):
+        """Write the table and the viewport list to file_path as JSON and mark the table saved.
+        `quiet` (autosave) shows no error message."""
         file_contents = self.build_table_file_contents(file_path)     # read the target before overwriting it
         try:
             with open(file_path, "w", encoding="utf-8") as json_file:
                 json.dump(file_contents, json_file, indent=4, ensure_ascii=False)
         except OSError as write_error:
-            messagebox.showerror("Save failed", f"Could not write file:\n{write_error}", parent=self.host_window)
+            if not quiet:
+                messagebox.showerror("Save failed", f"Could not write file:\n{write_error}", parent=self.host_window)
             return False
         self.current_file_path = file_path
         self.has_unsaved_changes = False
@@ -12438,9 +12524,10 @@ def classify_line(line: str, in_indication_block: bool):
     return line_type_by_prefix(line), False
 
 
-def build_control_text(enabled: bool, interval: float, options: dict) -> str:
-    """Control file contents: ON/OFF on the first line, then KEY=VALUE options."""
-    lines = ["ON" if enabled else "OFF", f"INTERVAL={interval:g}"]
+def build_control_text(enabled: bool, interval: float, options: dict, save_log: bool = True) -> str:
+    """Control file contents: ON/OFF on the first line, then KEY=VALUE options.  SAVE=0 tells the
+    exporter not to keep a log file (it writes only a live feed that it deletes when DCS stops)."""
+    lines = ["ON" if enabled else "OFF", f"INTERVAL={interval:g}", f"SAVE={1 if save_log else 0}"]
     for key, _label, _default in CAPTURE_OPTIONS:
         lines.append(f"{key}={1 if options.get(key) else 0}")
     return "\n".join(lines) + "\n"
@@ -12489,7 +12576,7 @@ def aircraft_from_log(log_path: Optional[str]) -> str:
     if not log_path:
         return "Unknown Aircraft"
     name = os.path.basename(log_path)
-    match = re.match(r"^(.+?)_Argument_Log(?:_\d+)?\.log$", name, re.IGNORECASE)
+    match = re.match(r"^(.+?)_Argument_Log(?:_\d+|_live)?\.(?:log|tmp)$", name, re.IGNORECASE)
     return match.group(1) if match else os.path.splitext(name)[0]
 
 
@@ -13528,6 +13615,11 @@ class ArgumentLoggerPanel:
             os.makedirs(self.log_dir, exist_ok=True)
         except OSError:
             pass
+        for stale_path in glob.glob(os.path.join(self.log_dir, "*_Argument_Log_live.tmp")):
+            try:                                   # a live feed left by a session that was not saving
+                os.remove(stale_path)
+            except OSError:
+                pass
 
         self.tail_fp = None
         self.tail_offset = 0
@@ -13585,6 +13677,8 @@ class ArgumentLoggerPanel:
         }
         saved_interval = str(getattr(host, "editor_settings", {}).get("scan_interval", "1"))
         self.interval_var = tk.StringVar(master=host, value=saved_interval if saved_interval in INTERVAL_CHOICES else "1")
+        self.save_log_var = tk.BooleanVar(      # Capture > Save log file; remembered between runs
+            master=host, value=bool(getattr(host, "editor_settings", {}).get("save_log_files", True)))
         self.display_value_var = tk.StringVar(master=host)
         self.min_change_var = tk.StringVar(master=host)
         self.file_filter_var = tk.StringVar(master=host, value=ALL_FILES_OPTION)
@@ -13765,6 +13859,7 @@ class ArgumentLoggerPanel:
         staged = {key: tk.BooleanVar(master=dialog, value=self.capture_vars[key].get())
                   for key, _label, _default in CAPTURE_OPTIONS}
         staged_interval = tk.StringVar(master=dialog, value=self.interval_var.get())
+        staged_save_log = tk.BooleanVar(master=dialog, value=self.save_log_var.get())
 
         content = tk.Frame(dialog, bg=PANEL_BG, padx=16, pady=12)
         content.pack(fill="both", expand=True)
@@ -13780,6 +13875,12 @@ class ArgumentLoggerPanel:
             style(tk.Checkbutton(content, text=label + " (slower)" if key == "PROBE" else label,
                                  variable=staged[key]))
         tk.Frame(content, bg=BORDER, height=1).pack(fill="x", pady=8)
+        tk.Label(content, text="Log File", bg=PANEL_BG, fg=TEXT_HEAD, font=FONT_HEAD, anchor="w").pack(fill="x", pady=(0, 4))
+        style(tk.Checkbutton(content, text="Save the log file (named for the aircraft)", variable=staged_save_log))
+        tk.Label(content, text="Off: the logger still runs and shows its data, but no log file is kept.\n"
+                               "Applies from the next DCS session.", bg=PANEL_BG, fg=TEXT_SEC, font=FONT_UI,
+                 justify="left", anchor="w").pack(fill="x")
+        tk.Frame(content, bg=BORDER, height=1).pack(fill="x", pady=8)
         tk.Label(content, text="Scan Interval", bg=PANEL_BG, fg=TEXT_HEAD, font=FONT_HEAD, anchor="w").pack(fill="x", pady=(0, 4))
         for value in INTERVAL_CHOICES:
             style(tk.Radiobutton(content, text=f"{value} s", value=value, variable=staged_interval))
@@ -13789,6 +13890,10 @@ class ArgumentLoggerPanel:
             for key, variable in staged.items():
                 self.capture_vars[key].set(variable.get())
             self.interval_var.set(staged_interval.get())
+            self.save_log_var.set(staged_save_log.get())
+            save_setting = getattr(self.host, "save_editor_setting", None)
+            if save_setting is not None:
+                save_setting("save_log_files", bool(self.save_log_var.get()))
             self._on_capture_changed()
             self.close_capture_dialog()
 
@@ -13944,7 +14049,7 @@ class ArgumentLoggerPanel:
         """Write the control file that tells the DCS side whether logging is ON or OFF, with the capture options and interval."""
         enabled = state.strip().upper() == "ON"
         options = {key: var.get() for key, var in self.capture_vars.items()}
-        text = build_control_text(enabled, self._scan_interval(), options)
+        text = build_control_text(enabled, self._scan_interval(), options, self.save_log_var.get())
         os.makedirs(os.path.dirname(self.control_path), exist_ok=True)
         # Write to a temporary file and swap it in so DCS never reads a
         # half-written control file.
@@ -14694,7 +14799,8 @@ class ArgumentLoggerPanel:
     def _open_tail_file(self) -> None:
         """Follow the newest log file: switch to a new log when one appears, and open it for
         reading (starting near its end when it is already large)."""
-        log_files = glob.glob(os.path.join(self.log_dir, "*.log"))
+        log_files = (glob.glob(os.path.join(self.log_dir, "*.log"))
+                     + glob.glob(os.path.join(self.log_dir, "*_Argument_Log_live.tmp")))   # live feed when not saving
         reset_time = getattr(self, "_reset_time", None)
         if reset_time is not None:          # Reset: only a log written since then
             log_files = [path for path in log_files if os.path.getmtime(path) >= reset_time]
@@ -15438,6 +15544,7 @@ class HeliosEditor(TkinterDnD.Tk if TkinterDnD else tk.Tk):
         self._mark_clean()
         self._documents.append(self._make_document_record(replace_on_open=True))
         self._render_document_tabs()
+        self.after(AUTOSAVE_INTERVAL_MS, self._autosave_tick)
 
     def _build_document_tabs(self, parent):
         """Add a profile-tab strip below the toolbar in a JSON subtab."""
@@ -15880,6 +15987,7 @@ class HeliosEditor(TkinterDnD.Tk if TkinterDnD else tk.Tk):
         file_menu.add_command(label="Save As…",   command=self._save_as)
         file_menu.add_command(label="Save As Helios Type…", command=self._save_as_helios_type)
         file_menu.add_command(label="Save As DCS Type…",    command=self._save_as_dcs_type)
+        file_menu.add_command(label="Restore…",   command=self._restore_version)
         file_menu.add_separator()
         file_menu.add_command(label="View Devices…", command=self._show_device_viewer)
         # file_menu.add_separator()
@@ -16664,9 +16772,12 @@ class HeliosEditor(TkinterDnD.Tk if TkinterDnD else tk.Tk):
         saving leave the "name" field as it was).  Only a profile with no name yet (a new one)
         gets '<type> <module>', which follows the type and module while it is being typed."""
         stored_name = self._data.get("name", "")
-        if not stored_name or stored_name == getattr(self, "_last_auto_name", None):
-            profile_type = self._header_vars["type"].get().strip()
-            module = self._header_vars["module"].get().strip()
+        profile_type = self._header_vars["type"].get().strip()
+        module = self._header_vars["module"].get().strip()
+        # A name that is empty, or only the Type ("DCS": made while the Module was still blank), is an
+        # automatic one and follows the Type and Module - "DCS F-16C" once the F-16C folder is loaded.
+        if (not stored_name or stored_name == getattr(self, "_last_auto_name", None)
+                or stored_name == profile_type):
             stored_name = f"{profile_type} {module}".strip()
             self._data["name"] = stored_name
             self._last_auto_name = stored_name
@@ -18097,6 +18208,17 @@ class HeliosEditor(TkinterDnD.Tk if TkinterDnD else tk.Tk):
             f"{added_count} new viewport{'' if added_count == 1 else 's'} added, "
             f"{found_count - added_count} already listed.", parent=self)
 
+    def apply_generated_header(self, aircraft_folder_name):
+        """Called by Generate: make sure the header has a Type (DCS when blank) and a Module (the
+        aircraft folder's name when blank), so the Name field - built from Type and Module - is
+        filled in.  A Type, Module or Name the interface already has is left as it is."""
+        self._sync_header_to_data()
+        if not self._header_vars["type"].get().strip():
+            self._header_vars["type"].set("DCS")
+        if not self._header_vars["module"].get().strip() and aircraft_folder_name:
+            self._header_vars["module"].set(aircraft_folder_name)
+        self._sync_header_to_data()          # _update_name fills the Name from Type and Module
+
     def apply_generated_vehicles(self, vehicle_names):
         """Called by Generate: put the vehicles found (make_flyable calls of entry.lua) in the
         header's Vehicles field, comma separated.  A profile opened from a file keeps the
@@ -18955,6 +19077,173 @@ class HeliosEditor(TkinterDnD.Tk if TkinterDnD else tk.Tk):
         self._set_sort_method(method)
         self._write(self._current_file)
 
+    # ── Autosave and Restore ───────────────────────────────────────────────────
+    def _autosave_tick(self):
+        """Every AUTOSAVE_INTERVAL_MS: write each open file that has been saved before and has
+        changed since (see _autosave_all).  Nothing is asked or shown; a failure waits for the next
+        pass."""
+        try:
+            self._autosave_all()
+        except Exception:
+            pass
+        try:
+            self.after(AUTOSAVE_INTERVAL_MS, self._autosave_tick)
+        except tk.TclError:
+            pass
+
+    def _autosave_all(self):
+        """Autosave the JSON documents, the reference tables and the Text Editor files that already
+        have a file of their own.  A file never saved is left alone (it has no place to write to)."""
+        json_paths = set()
+        for index, document in enumerate(self._documents):
+            # (the active document is read live, so nothing is captured here)
+            path = self._current_file if index == self._active_document_index else document.get("current_file")
+            if path:
+                json_paths.add(self._sync_path_key(path))
+                self._autosave_json_document(index)
+        for reference_panel in (self._command_table_panel, self._old_reference_panel):
+            if reference_panel is not None and reference_panel.winfo_exists():
+                reference_panel.autosave()
+        if self._text_editor is not None:
+            # A file open as JSON is saved by the JSON autosave above, never by the Text Editor's.
+            self._text_editor.autosave_saved_documents(skip_path_keys=json_paths, path_key=self._sync_path_key)
+
+    def _autosave_json_document(self, index):
+        """Write document `index` to its file when it has unsaved changes.  Returns True when written.
+        Silent: no sort-order, collision or "Saved" prompts (the sort order in use is kept)."""
+        if not self._document_is_dirty(index):
+            return False
+        document = self._documents[index]
+        active = index == self._active_document_index
+        path = self._current_file if active else document["current_file"]
+        if not path:
+            return False
+        if not os.path.isdir(os.path.dirname(path) or "."):
+            return False
+        try:
+            payload = self._build_save_payload(
+                data=None if active else document["data"],
+                sort_method=self._sort_method if active else document.get("sort_method"))
+            text = json.dumps(payload, indent=2)
+            write_file_atomically(path, text)
+        except Exception:
+            return False
+        add_history_version(path, text)
+        if active:
+            self._mark_clean()
+            self._pending_saved_editor_syncs[self._sync_path_key(path)] = {
+                "source": "json", "path": path, "content": text}
+            self._sync_saved_editor_changes()
+        else:
+            document["clean_signature"] = self._stored_document_signature(document)
+            self._render_document_tabs()
+        return True
+
+    def _restore_version(self):
+        """JSON > Restore: choose one of the saved versions of the active JSON from the last hour and
+        put it back.  Versions older than an hour are discarded; the state being replaced is
+        kept as a version too, so a restore can itself be undone."""
+        path = self._current_file
+        if not path:
+            messagebox.showinfo("Restore", "Save this JSON first.  Versions are kept for files that have "
+                                "been saved.", parent=self)
+            return
+        versions = history_versions(path)
+        if not versions:
+            messagebox.showinfo("Restore", "No versions of this JSON from the last hour are stored yet.",
+                                parent=self)
+            return
+        chosen_path = self._ask_restore_version(path, versions)
+        if chosen_path is None:
+            return
+        try:
+            restored = self._read_profile_file(chosen_path)
+        except Exception as error:
+            messagebox.showerror("Restore Failed", str(error), parent=self)
+            return
+        try:                                          # keep what is being replaced
+            add_history_version(path, json.dumps(self._build_save_payload(), indent=2))
+        except Exception:
+            pass
+        self._push_undo_state()
+        self._data = restored
+        self._sync_data_to_header()
+        self._sort_functions()
+        self._refresh_all()
+        saved_payload = self._build_save_payload()
+        try:
+            text = json.dumps(saved_payload, indent=2)
+            write_file_atomically(path, text)
+        except OSError as error:
+            messagebox.showerror("Restore Failed", f"The file could not be written:\n{error}", parent=self)
+            return
+        self._mark_clean()
+        self._pending_saved_editor_syncs[self._sync_path_key(path)] = {"source": "json", "path": path, "content": text}
+        self._sync_saved_editor_changes()
+        history_versions(path)                        # discards the versions outside the last hour
+        self._update_window_title()
+
+    def _ask_restore_version(self, path, versions):
+        """Modal list of the stored versions (time stamp, age, number of functions).  Returns the
+        chosen version's file path, or None."""
+        dialog = tk.Toplevel(self)
+        dialog.transient(self)
+        dialog.title("Restore — Choose a Time")
+        dialog.configure(bg=DARK_BG)
+        dialog.resizable(False, False)
+        dialog.grab_set()
+        tk.Label(dialog, text=f"Restore {os.path.basename(path)} to its state at:", bg=DARK_BG,
+                 fg=TEXT_HEAD, font=FONT_HEAD).pack(anchor="w", padx=18, pady=(16, 6))
+        tk.Label(dialog, text="Versions from the last hour.  Older versions are discarded.", bg=DARK_BG,
+                 fg=TEXT_SEC, font=FONT_UI).pack(anchor="w", padx=18, pady=(0, 8))
+        frame = tk.Frame(dialog, bg=DARK_BG)
+        frame.pack(fill="both", expand=True, padx=18)
+        scrollbar = ttk.Scrollbar(frame, orient="vertical")
+        table = ttk.Treeview(frame, columns=("time", "age", "functions"), show="headings", height=12,
+                             selectmode="browse", yscrollcommand=scrollbar.set)
+        scrollbar.configure(command=table.yview)
+        for column_id, heading, width in (("time", "Time", 150), ("age", "Age", 110), ("functions", "Functions", 90)):
+            table.heading(column_id, text=heading, anchor="w")
+            table.column(column_id, width=width, anchor="w")
+        now = time.time()
+        paths_by_item = {}
+        for stamp, version_path in versions:
+            try:
+                with open(version_path, "r", encoding="utf-8") as version_file:
+                    function_count = len(json.load(version_file).get("functions", []))
+            except (OSError, ValueError, AttributeError):
+                function_count = "?"
+            minutes, seconds = divmod(int(max(now - stamp, 0)), 60)
+            age = f"{minutes} min {seconds:02d} s ago" if minutes else f"{seconds} s ago"
+            item = table.insert("", "end", values=(time.strftime("%H:%M:%S", time.localtime(stamp)), age, function_count))
+            paths_by_item[item] = version_path
+        table.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        first_item = table.get_children()[0]
+        table.selection_set(first_item)
+        table.focus(first_item)
+        result = {"path": None}
+
+        def confirm(_event=None):
+            """Restore button: remember the selected version and close."""
+            selected = table.selection()
+            if selected:
+                result["path"] = paths_by_item[selected[0]]
+                dialog.destroy()
+
+        table.bind("<Double-1>", confirm)
+        buttons = tk.Frame(dialog, bg=DARK_BG)
+        buttons.pack(fill="x", padx=18, pady=(12, 16))
+        tk.Button(buttons, text="Restore", bg=ACCENT, fg=DARK_BG, font=FONT_HEAD, relief="flat", padx=16, pady=5,
+                  cursor="hand2", command=confirm).pack(side="right", padx=(6, 0))
+        tk.Button(buttons, text="Cancel", bg=MID_BG, fg=TEXT_SEC, font=FONT_UI, relief="flat", padx=16, pady=5,
+                  cursor="hand2", command=dialog.destroy).pack(side="right")
+        dialog.update_idletasks()
+        position_x, position_y = centered_position_on_parent(self, dialog.winfo_reqwidth(), dialog.winfo_reqheight())
+        dialog.geometry(f"+{position_x}+{position_y}")
+        self.wait_window(dialog)
+        return result["path"]
+
     def _save_as_helios_type(self):
         """JSON > Save As Helios Type: Save As with the file name starting "Helios."."""
         self._save_as(prefix=HELIOS_FILE_PREFIX)
@@ -18975,8 +19264,10 @@ class HeliosEditor(TkinterDnD.Tk if TkinterDnD else tk.Tk):
         if method is None:
             return
         self._set_sort_method(method)
+        type_prefix = prefix or (self._header_vars["type"].get().strip() + "." if self._header_vars["type"].get().strip()
+                                 else None)             # "<Type>.<Module>.hif.json"  (DCS.F-16C.hif.json)
         suggested_name = ("" if self._current_file
-                          else interface_file_name(self._header_vars["module"].get(), prefix))
+                          else interface_file_name(self._header_vars["module"].get(), type_prefix))
         initial_file = suggested_name or (os.path.basename(self._current_file) if self._current_file else "")
         if prefix:
             initial_file = swap_interface_prefix(initial_file, prefix)
@@ -19057,13 +19348,16 @@ class HeliosEditor(TkinterDnD.Tk if TkinterDnD else tk.Tk):
         self.wait_window(dialog)
         return result["method"]
 
-    def _build_save_payload(self):
+    def _build_save_payload(self, data=None, sort_method=None):
         """Build the exact dict written to disk on Save: prettified device/name
         labels, functions ordered by the active sort method, and every number
         cast to a string. Shared by the writer and the read-only Full View tab
-        so the two always agree."""
-        self._sync_header_to_data()
-        payload = strip_private_fields(copy.deepcopy(self._data))
+        so the two always agree.  `data` / `sort_method` build the payload of a stored
+        (not active) document, as autosave does."""
+        if data is None:
+            self._sync_header_to_data()
+            data = self._data
+        payload = strip_private_fields(copy.deepcopy(data))
 
         # Prettify the Device and Name of every function on the way out, so the
         # saved file carries the cleaned-up labels (matches what the grid shows).
@@ -19080,7 +19374,8 @@ class HeliosEditor(TkinterDnD.Tk if TkinterDnD else tk.Tk):
 
         # Order by whichever method is active (device/action, or device-name then
         # name) — the same ordering the Full View shows.
-        payload["functions"] = sorted(payload["functions"], key=self._current_sort_key())
+        sort_key = SORT_METHODS.get(sort_method or self._sort_method, SORT_METHODS["deviceaction"])[1]
+        payload["functions"] = sorted(payload["functions"], key=sort_key)
 
         # On save, cast every numeric value to a string throughout the file.
         return cast_numbers_to_strings(payload)
@@ -19120,6 +19415,7 @@ class HeliosEditor(TkinterDnD.Tk if TkinterDnD else tk.Tk):
         try:
             with open(path, "w", encoding="utf-8") as profile_file:
                 json.dump(saved_payload, profile_file, indent=2)
+            add_history_version(path, json.dumps(saved_payload, indent=2))     # a version JSON > Restore can offer
             self._mark_clean()                   # a successful save makes the current state the clean baseline
             self._pending_saved_editor_syncs[self._sync_path_key(path)] = {
                 "source": "json",

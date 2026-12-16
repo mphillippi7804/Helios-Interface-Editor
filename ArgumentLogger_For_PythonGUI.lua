@@ -33,6 +33,9 @@ loggerDirectory = loggerDirectory:gsub("\\", "/")
 local logDirectory = loggerDirectory .. "/Logs"
 local controlFilePath = loggerDirectory .. "/ArgumentLogger_For_PythonGUI.control"
 local logFile = nil
+local logFilePath = nil
+local logIsScratch = false      -- true: SAVE=0, the log is only a live feed and is deleted when DCS stops
+local saveLogFiles = true       -- from SAVE= in the control file (the GUI's "Save log file" toggle)
 local logDirty = false
 local loggingEnabled = false
 
@@ -148,6 +151,8 @@ local function readControl()
 				end
 			elseif key == "STATE" then
 				enabled = isTruthy(value)
+			elseif key == "SAVE" then
+				saveLogFiles = isTruthy(value)
 			elseif DEFAULT_OPTIONS[key] ~= nil then
 				newOpts[key] = isTruthy(value)
 			end
@@ -203,6 +208,15 @@ local function openNewLogFile()
         aircraftName = "UnknownAircraft"
     end
 
+    logIsScratch = not saveLogFiles
+    if logIsScratch then
+        -- Not saving: the GUI still needs a live feed, so one scratch file named <aircraft>_Argument_Log_live.tmp
+        -- is overwritten each session and removed when DCS stops.  No numbered save file is created.
+        logFilePath = string.format("%s/%s_Argument_Log_live.tmp", logDirectory, aircraftName)
+        logFile = assert(io.open(logFilePath, "w"))
+        return
+    end
+
     local index = 1
     while true do
         local suffix = index == 1 and "" or "_" .. index
@@ -212,6 +226,7 @@ local function openNewLogFile()
             existingFile:close()
             index = index + 1
         else
+            logFilePath = path
             logFile = assert(io.open(path, "w"))
             return
         end
@@ -737,6 +752,9 @@ function LuaExportStop()
 		logFile:flush()
         logFile:close()
 		logFile = nil
+        if logIsScratch and logFilePath then
+            pcall(os.remove, logFilePath)     -- not saving: leave no log file behind
+        end
     end
 	if PrevExport.LuaExportStop then
 		PrevExport.LuaExportStop()

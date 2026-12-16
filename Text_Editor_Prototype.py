@@ -698,6 +698,28 @@ class TextEditorPrototype:
         self._update_title()
         return True
 
+    def autosave_saved_documents(self, skip_path_keys=(), path_key=None):
+        """Autosave: write every document that already has a file and has unsaved changes, with no
+        messages.  Files whose path_key(path) is in skip_path_keys are left to the caller."""
+        for document in list(self.documents):
+            path = document["path"]
+            if path is None or not document["dirty"]:
+                continue
+            if path_key is not None and path_key(path) in skip_path_keys:
+                continue
+            text = document["editor"].text.get("1.0", "end-1c")
+            if document["newline"] != "\n":
+                text = text.replace("\n", document["newline"])
+            try:
+                Path(path).write_bytes(text.encode(document["encoding"]))
+            except (OSError, UnicodeError):
+                continue
+            document["saved_content"] = text
+            document["dirty"] = False
+            document["editor"].text.edit_modified(False)
+        self._refresh_tab_labels()
+        self._update_title()
+
     def save_current(self, _event=None):
         return self._save_document(self._current_document())
 
