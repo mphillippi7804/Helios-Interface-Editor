@@ -2041,7 +2041,7 @@ class EntryDialog(tk.Toplevel):
                         (existing or {}).get("valueDescription", ""), row=row)
 
         self._expose_unscaled_var = tk.BooleanVar(
-            value=self._coerce_bool_value((existing or {}).get("exposeunscaledvalue", True), True)
+            value=self._coerce_bool_value((existing or {}).get("exposeunscaledvalue", existing is None), True)
         )
         expose_text_var = tk.StringVar(value="true" if self._expose_unscaled_var.get() else "false")
         self._expose_unscaled_var.trace_add(
@@ -18857,7 +18857,7 @@ class HeliosEditor(TkinterDnD.Tk if TkinterDnD else tk.Tk):
         if reopen_index is not None and not self._confirm_reopen_dirty_document(path, reopen_index):
             return False
         try:
-            loaded = self._read_profile_file(path)
+            loaded = self._read_profile_file(path, reset_unscaled_value=True)
             self._capture_active_document()
             document = self._make_opened_document(loaded, path)
             document_index = self._place_opened_document(document, reopen_index)
@@ -18892,7 +18892,7 @@ class HeliosEditor(TkinterDnD.Tk if TkinterDnD else tk.Tk):
         return True
 
     @staticmethod
-    def _read_profile_file(path):
+    def _read_profile_file(path, reset_unscaled_value=False):
         """The profile JSON in a file, with numeric text cast back to numbers, action-id keys
         normalised and the vehicles / functions lists present."""
         with open(path, "r", encoding="utf-8") as handle:
@@ -18903,6 +18903,12 @@ class HeliosEditor(TkinterDnD.Tk if TkinterDnD else tk.Tk):
             loaded["vehicles"] = []
         if "functions" not in loaded:
             loaded["functions"] = []
+        for function in loaded["functions"]:
+            if isinstance(function, dict) and function.get("heliosType") == DCS_LEADER + "ScaledNetworkValue":
+                # Opening a file: every Scaled Network Value starts as "exposeunscaledvalue": false, whether
+                # the file said true or said nothing.  Restore keeps what the saved version says.
+                if reset_unscaled_value or "exposeunscaledvalue" not in function:
+                    function["exposeunscaledvalue"] = False
         return loaded
 
     def _make_opened_document(self, loaded, path):
