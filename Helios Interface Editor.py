@@ -9951,10 +9951,12 @@ class ProfileExplorerPanel(tk.Frame):
                  justify="left").pack(fill="x", padx=10, pady=(6, 2))
         toolbar = tk.Frame(self, bg=PANEL_BG)
         toolbar.pack(fill="x", padx=10, pady=(2, 6))
-        self.save_button = tk.Button(toolbar, text="Save Both", bg=ACCENT2, fg=DARK_BG, font=FONT_HEAD, relief="flat",
+        tk.Button(toolbar, text="Load Profile", bg=MID_BG, fg=TEXT_PRI, font=FONT_HEAD, relief="flat", padx=14,
+                  pady=3, cursor="hand2", command=actions.get("load_profile")).pack(side="left", padx=(0, 8))
+        self.save_button = tk.Button(toolbar, text="Save Updates", bg=ACCENT2, fg=DARK_BG, font=FONT_HEAD, relief="flat",
                                      padx=14, pady=3, cursor="hand2", command=actions.get("save_both"))
         self.save_button.pack(side="left")
-        tk.Button(toolbar, text="Set to Reference", bg=MID_BG, fg=TEXT_PRI, font=FONT_HEAD, relief="flat", padx=14,
+        tk.Button(toolbar, text="Set to Reference Names", bg=MID_BG, fg=TEXT_PRI, font=FONT_HEAD, relief="flat", padx=14,
                   pady=3, cursor="hand2", command=actions.get("set_reference")).pack(side="left", padx=(8, 0))
         self.status_var = tk.StringVar(master=self, value="")
         tk.Label(toolbar, textvariable=self.status_var, bg=PANEL_BG, fg=ACCENT2, font=FONT_UI, anchor="w").pack(
@@ -10035,7 +10037,7 @@ class ProfileExplorerPanel(tk.Frame):
         title_row.pack(fill="x", pady=(6, 4))
         tk.Label(title_row, textvariable=self.interface_title_var, bg=PANEL_BG, fg=TEXT_HEAD, font=FONT_HEAD,
                  anchor="w").pack(side="left")
-        for text, key in (("Re-Label", "relabel"), ("Default", "default")):
+        for text, key in (("Re-Label", "relabel"), ("Default Reference Name", "default")):
             tk.Button(title_row, text=text, bg=MID_BG, fg=TEXT_PRI, font=FONT_UI, relief="flat", padx=12, pady=1,
                       cursor="hand2", command=actions.get(key)).pack(side="left", padx=(10, 0))
         holder = tk.Frame(bottom, bg=PANEL_BG)
@@ -19087,7 +19089,8 @@ class HeliosEditor(TkinterDnD.Tk if TkinterDnD else tk.Tk):
         self._profile_frame = tk.Frame(self._main_notebook, bg=PANEL_BG)
         self._main_notebook.add(self._profile_frame, text=PROFILE_TAB_LABEL)
         self._profile_panel = ProfileExplorerPanel(self._profile_frame, {
-            "save_both": self._explorer_save_both, "set_reference": self._explorer_set_reference,
+            "load_profile": self._profile_open_profile, "save_both": self._explorer_save_both,
+            "set_reference": self._explorer_set_reference,
             "relabel": self._explorer_relabel, "default": self._explorer_default})
         self._profile_panel.pack(fill="both", expand=True)
         if getattr(self, "_explorer_profile_path", None):
@@ -20736,7 +20739,7 @@ class HeliosEditor(TkinterDnD.Tk if TkinterDnD else tk.Tk):
 
     def _explorer_profile_text_for(self, profile_path, reread):
         """The text of the profile the tab works on: read from the file when it is opened (or reread), else the
-        text the tab already holds, so relabelled names stay until Save Both."""
+        text the tab already holds, so relabelled names stay until Save Updates."""
         if (reread or getattr(self, "_explorer_profile_text", None) is None
                 or profile_path != getattr(self, "_explorer_profile_path", None)):
             self._explorer_profile_text, self._explorer_profile_encoding = read_profile_text_and_encoding(profile_path)
@@ -20778,7 +20781,7 @@ class HeliosEditor(TkinterDnD.Tk if TkinterDnD else tk.Tk):
             self._main_notebook.select(self._profile_frame)
         return True
 
-    # ---- Profile tab: Save Both, Set to Reference, Re-Label, Default
+    # ---- Profile tab: Load Profile, Save Updates, Set to Reference Names, Re-Label, Default Reference Name
     def _explorer_active_interface(self):
         """The DiagramInterface the Profile tab is analysed against when it is the active interface, else None
         (a message says what is missing)."""
@@ -20924,10 +20927,10 @@ class HeliosEditor(TkinterDnD.Tk if TkinterDnD else tk.Tk):
         self._explorer_apply_labels(changes, "Re-Label")
 
     def _explorer_save_both(self):
-        """Save Both: write the profile (when it changed) and the interface."""
+        """Save Updates: write the profile (when it changed) and the interface."""
         path = getattr(self, "_explorer_profile_path", None)
         if not path:
-            messagebox.showinfo("Save Both", "Open a profile first (Profile > Open Profile).", parent=self)
+            messagebox.showinfo("Save Updates", "Open a profile first (Profile > Open Profile).", parent=self)
             return
         saved = []
         if getattr(self, "_explorer_profile_dirty", False):
@@ -20938,7 +20941,7 @@ class HeliosEditor(TkinterDnD.Tk if TkinterDnD else tk.Tk):
                 with open(path, "wb") as profile_file:
                     profile_file.write(self._explorer_profile_text.encode(self._explorer_profile_encoding))
             except OSError as error:
-                messagebox.showerror("Save Both", f"The profile could not be saved:\n{error}", parent=self)
+                messagebox.showerror("Save Updates", f"The profile could not be saved:\n{error}", parent=self)
                 return
             self._explorer_profile_dirty = False
             saved.append("profile")
