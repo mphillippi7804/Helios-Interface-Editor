@@ -1,9 +1,9 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('Helios Interface Editor.ico', '.'), ('Tabs', 'Tabs')]
+datas = [('Helios Interface Editor.ico', '.')]
 binaries = []
-hiddenimports = ['Tabs.JSON Controls', 'Tabs.Reference Data', 'Tabs.Aircraft Data', 'Tabs.Profile', 'Tabs.Text Editor']
+hiddenimports = []
 tmp_ret = collect_all('tkinterdnd2')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
